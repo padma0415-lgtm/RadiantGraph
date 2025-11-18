@@ -1,0 +1,50 @@
+# --- 7. SERVING & ANALYTICS (Gold Layer Simulation) ---
+
+print("\n--- SERVING & ANALYTICS ---")
+
+# Reload the Parquet data to simulate a fresh query session (Databricks)
+df_gold = spark.read.parquet(os.path.join(SILVER_PATH, "normalized_members"))
+df_gold.createOrReplaceTempView("member_data")
+
+# a) Count of unique members per client (simple aggregation)
+print("\n[a] Count of unique members per client:")
+spark.sql("""
+    SELECT 
+        client_id, 
+        COUNT(DISTINCT member_id) AS unique_member_count 
+    FROM member_data 
+    GROUP BY client_id
+""").show()
+
+# b) Top ZIP codes by member count (geospatial analysis foundation)
+print("\n[b] Top ZIP codes by member count:")
+spark.sql("""
+    SELECT 
+        zip5, 
+        COUNT(member_id) AS member_count 
+    FROM member_data 
+    GROUP BY zip5 
+    ORDER BY member_count DESC 
+    LIMIT 5
+""").show()
+
+# c) Ingestion error rate (retrieved from the Audit Log)
+print(f"\n[c] Ingestion error rate (for file: {INPUT_FILE_NAME}):")
+conn = sqlite3.connect(AUDIT_DB_PATH)
+audit_df = pd.read_sql_query(f"""
+    SELECT 
+        ingestion_time, 
+        record_count_error, 
+        record_count_raw, 
+        error_rate 
+    FROM audit_log 
+    WHERE client_id='{CLIENT_ID}' AND file_name='{INPUT_FILE_NAME}' 
+    ORDER BY ingestion_time DESC 
+    LIMIT 1
+""", conn)
+conn.close()
+print(audit_df.to_markdown(index=False))
+
+# Stop Spark Session
+spark.stop()
+print("\nPipeline complete. Spark session terminated.")

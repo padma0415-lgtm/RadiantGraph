@@ -1,0 +1,20 @@
+ CLIENT-SPECIFIC MAPPINGS
+
+Defines how each client's raw column maps to the Target Schema name (using the raw column name).
+
+client_mappings:
+CLIENT_A:
+member_id: "MEMBER_IDENTIFIER_CLIENT"
+first_name: "First_Name"
+last_name: "LastName"
+dob: "DateOfBirth"
+gender: "GENDER_CODE"
+phone: "Phone_Number"
+email: "Email_Address"
+zip5: "ZIP_CODE"
+plan_id: "PLAN_ID_RAW"
+
+paths:
+  bronze_path: "s3://radiantgraph/client_a/bronze/"
+  silver_path: "s3://radiantgraph/client_a/silver/"
+  audit_db_path: "s3://radiantgraph/client_a/audit/audit_log.db"

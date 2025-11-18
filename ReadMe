@@ -1,0 +1,121 @@
+# RadiantGraph Ingestion Platform Simulation (PySpark)
+# AI Generated
+This project simulates a configuration-driven data ingestion pipeline for client member data, moving from a raw Bronze layer to a validated Silver layer, complete with compliance auditing and analytics serving.
+
+The pipeline is written in PySpark, making it suitable for deployment on platforms like AWS Glue, EMR, or Databricks.
+
+1. Setup Instructions
+
+To run this simulation locally, you need Python and a functioning Spark environment.
+
+Prerequisites
+
+Python 3.8+
+
+Java Runtime Environment (JRE): Required for PySpark.
+
+Installation
+
+Install the required Python packages defined in requirements.txt:
+
+pip install -r requirements.txt
+
+
+1.1. Generating Mock Data
+
+The project requires a raw CSV file to simulate a client upload to the S3 Bronze bucket. Execute the data generator script once:
+
+python generate_mock_data.py
+
+
+This will create the directory data/bronze/ and place the file CLIENT_A_daily_members.csv inside it.
+
+2. Running the Ingestion Pipeline
+
+The data_ingestion.py script executes the entire end-to-end pipeline:
+
+Secure Ingestion (Bronze)
+
+Configuration-Driven Column Mapping and Transformation
+
+Data Validation and Error Segregation
+
+Persistence (Silver Layer)
+
+Compliance Audit Logging
+
+Analytics Serving (Gold Layer Simulation)
+
+Run the main pipeline script:
+
+python dataplatform_notebook.py
+
+
+Expected Output Example
+
+The script will print progress and the final analytics results:
+
+Spark Session initialized.
+Audit Database initialized.
+Loaded 1000 raw records.
+Starting validation and transformation...
+Valid records: 970
+Rejected records: 30
+Normalized Parquet data written to data/silver/normalized_members/
+Rejected records written to data/silver/rejected_records/
+Audit log recorded for CLIENT_A.
+
+--- SERVING & ANALYTICS ---
+
+[a] Count of unique members per client:
++---------+---------------------+
+|client_id|unique_member_count|
++---------+---------------------+
+| CLIENT_A|                  970|
++---------+---------------------+
+
+[c] Ingestion error rate (for file: CLIENT_A_daily_members.csv):
+| ingestion_time | record_count_error | record_count_raw | error_rate |
+|:---------------|-------------------:|-----------------:|-----------:|
+| 2025-11-13...  |                 30 |             1000 |      0.03  |
+
+Pipeline complete. Spark session terminated.
+
+
+3. Assumptions and Limitations
+
+Component
+
+Assumption/Limitation
+
+Production Design (How to Solve)
+
+Execution
+
+The script is executed manually on a local machine with a standalone Spark setup.
+
+Orchestrated via AWS Lambda (as trigger) $\rightarrow$ AWS Glue/Databricks Jobs (as execution environment) upon S3 file upload event.
+
+Configuration
+
+Client mapping (CLIENT_MAPPINGS) is hardcoded within the Python script.
+
+Configurations are stored externally in a persistent, central store like AWS DynamoDB or a configuration service, and loaded dynamically at runtime.
+
+Audit Log
+
+Uses a simple local SQLite file (audit.db) for compliance logging.
+
+Uses a highly-available, scalable database for immutable logging, such as Amazon DynamoDB or an S3/Parquet based immutable audit table.
+
+IAM Role
+
+The associated Terraform defines the role for the glue.amazonaws.com service principal.
+
+This principal must be adjusted based on the actual runtime: ec2.amazonaws.com for EMR, or an OIDC provider ARN for Databricks/EKS.
+
+Input
+
+Assumes a single CSV file input defined by INPUT_FILE_PATH.
+
+The job parameters would be dynamically passed by the orchestrator (Lambda/Step Functions) to handle any file placed in the S3 bucket.

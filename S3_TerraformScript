@@ -1,0 +1,104 @@
+# Terraform code to provision the Bronze Ingestion Bucket and IAM Role
+# Region: us-east-1 (or desired AWS region)
+#Leveraged AI for Terraform.
+
+# --- 1. S3 INGESTION BUCKET (BRONZE ZONE) ---
+
+resource "aws_s3_bucket" "radiantgraph_ingestion_bronze" {
+  bucket = "radiantgraph-client-ingestion-bronze-us-east-1"
+  acl    = "private"
+  
+  # Compliance Requirement: Server-Side Encryption (HIPAA/SOC 2)
+  server_side_encryption_configuration {
+    rule {
+      apply_server_side_encryption_by_default {
+        sse_algorithm = "AES256"
+      }
+    }
+  }
+
+  # Compliance Requirement: Block Public Access
+  # Ensures no accidental public exposure of PHI/Client data
+  block_public_access {
+    block_public_acls       = true
+    block_public_policy     = true
+    ignore_public_acls      = true
+    restrict_public_buckets = true
+  }
+
+  # Requirement: Enable Versioning for accidental deletion protection
+  versioning {
+    enabled = true
+  }
+
+  tags = {
+    Name        = "RadiantGraph Ingestion Bronze"
+    Environment = "Prod"
+    Layer       = "Bronze"
+  }
+}
+
+# --- 2. IAM POLICY (S3 READ ACCESS) ---
+
+# This policy grants the minimum necessary permission: reading objects from the ingestion bucket.
+resource "aws_iam_policy" "ingestion_reader_policy" {
+  name        = "RadiantGraphIngestionReaderPolicy"
+  description = "Allows the data job to read objects from the Bronze Ingestion bucket."
+
+  policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Effect = "Allow",
+        Action = [
+          "s3:GetObject",
+          "s3:ListBucket"
+        ],
+        Resource = [
+          aws_s3_bucket.radiantgraph_ingestion_bronze.arn,
+          "${aws_s3_bucket.radiantgraph_ingestion_bronze.arn}/*"
+        ]
+      },
+    ]
+  })
+}
+
+# --- 3. IAM ROLE (ASSUMED BY THE SPARK COMPUTE) ---
+
+# This role is assumed by the compute service (e.g., AWS Glue, which uses the service principal 'glue.amazonaws.com')
+# In a Databricks/EKS environment, this trust relationship would be configured slightly differently.
+resource "aws_iam_role" "data_ingestor_role" {
+  name               = "RadiantGraphDataIngestorRole"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [
+      {
+        Action = "sts:AssumeRole",
+        Effect = "Allow",
+        Principal = {
+          #  Use 'ec2.amazonaws.com' for EMR/EC2 or the OIDC provider for EKS/Databricks.
+          Service = "ec2.amazonaws.com" 
+        }
+        Sid = ""
+      },
+    ]
+  })
+}
+
+# Attach the read policy to the Ingestor Role
+resource "aws_iam_role_policy_attachment" "ingestion_reader_attach" {
+  role       = aws_iam_role.data_ingestor_role.name
+  policy_arn = aws_iam_policy.ingestion_reader_policy.arn
+}
+
+# --- OUTPUTS (For use in other Terraform modules, like the Glue/Databricks job definition) ---
+
+output "ingestion_bucket_name" {
+  description = "The name of the S3 Bronze ingestion bucket."
+  value       = aws_s3_bucket.radiantgraph_ingestion_bronze.id
+}
+
+output "ingestor_iam_role_arn" {
+  description = "The ARN of the IAM role that the PySpark job will assume."
+  value       = aws_iam_role.data_ingestor_role.arn
+}

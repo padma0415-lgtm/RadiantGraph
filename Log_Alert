@@ -1,0 +1,70 @@
+import data_ingestion as v
+
+#AI generated Code 
+
+# Context Variables from the Ingestion Workflow (dataplatform_notebook.py output)
+CLIENT_ID = v.CLIENT_ID
+TIMESTAMP = v.TIMESTAMP
+RECORD_COUNT_VALID = v.RECORD_COUNT_VALID
+RECORD_COUNT_ERROR = v.RECORD_COUNT_ERROR
+
+# Using the AWS SDK (e.g., Python's boto3)
+cloudwatch = connect_to_cloudwatch()
+
+# Publish custom metrics for the current ingestion run
+cloudwatch.put_metric_data(
+    Namespace='RadiantGraph/IngestionPipeline',
+    MetricData=[
+        {
+            'MetricName': 'ValidRecords',
+            'Dimensions': [{'Name': 'ClientID', 'Value': CLIENT_ID}],
+            'Timestamp': TIMESTAMP,
+            'Value': RECORD_COUNT_VALID,
+            'Unit': 'Count'
+        },
+        {
+            'MetricName': 'RejectedRecords',
+            'Dimensions': [{'Name': 'ClientID', 'Value': CLIENT_ID}],
+            'Timestamp': TIMESTAMP,
+            'Value': RECORD_COUNT_ERROR,
+            'Unit': 'Count'
+        },
+        {
+            'MetricName': 'RawRecords',
+            'Dimensions': [{'Name': 'ClientID', 'Value': CLIENT_ID}],
+            'Timestamp': TIMESTAMP,
+            'Value': RECORD_COUNT_VALID + RECORD_COUNT_ERROR,
+            'Unit': 'Count'
+        }
+    ]
+)
+
+
+# --- 2. CloudWatch Calculated Metric (Setup in Console/Terraform) ---
+
+METRIC_MATH_EXPRESSION = "m1 / m2 * 100"
+# Where:
+# m1 = METRIC('RadiantGraph/IngestionPipeline', 'RejectedRecords', 'ClientID', 'CLIENT_A')
+# m2 = METRIC('RadiantGraph/IngestionPipeline', 'RawRecords', 'ClientID', 'CLIENT_A')
+
+
+# --- 3. CloudWatch Alarm Setup (Setup in Console/Terraform) ---
+
+# Create an alarm based on the calculated metric
+cloudwatch.put_metric_alarm(
+    AlarmName='HighIngestionErrorRate-CLIENT_A',
+    MetricName='ErrorRate_CLIENT_A', # The Calculated Metric from step 2
+    Namespace='RadiantGraph/IngestionPipeline',
+    ComparisonOperator='GreaterThanThreshold',
+    Threshold=1.0,  # Alert if the error rate exceeds 1.0%
+    EvaluationPeriods=1,
+    DatapointsToAlarm=1,
+    Statistic='Maximum',
+    Period=300, # Check every 5 minutes
+    # Send notification to a topic (e.g., PagerDuty, email, Slack)
+    AlarmActions=['arn:aws:sns:REGION:ACCOUNT_ID:DataPlatformAlerts']
+)
+
+
+
+

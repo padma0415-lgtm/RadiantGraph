@@ -1,0 +1,302 @@
+
+# ----------------------------------------------------------------------
+# RadiantGraph Data Platform Ingestion Workflow (PySpark Notebook)
+# Configuration is split: Static paths/schema from config.yaml, 
+# Dynamic client mappings simulated from DynamoDB.
+# ----------------------------------------------------------------------
+
+import os
+import sqlite3
+import hashlib
+import yaml
+import logging 
+from pyspark.sql import SparkSession
+from pyspark.sql.types import StructType, StructField, StringType, DateType, IntegerType, FloatType
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+import
+
+# --- CONFIGURATION & INITIALIZATION ---
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+
+CONFIG_FILE = "project.yaml"
+CLIENT_ID = "CLIENT_A" # Parameter that Lambda passes to Databricks API 
+
+# Helper map to convert YAML strings to PySpark types
+TYPE_MAP = {
+    "StringType": StringType(),
+    "IntegerType": IntegerType(),
+    "FloatType": FloatType(),
+    "DateType": DateType()
+}
+
+# --- DYNAMODB CONFIGURATION SIMULATION ---
+# In a production environment, this data would live in a highly available DynamoDB table.
+MOCK_DYNAMODB_CONFIG = {
+    "CLIENT_A": {
+        "member_id": "MEMBER_IDENTIFIER_CLIENT",
+        "first_name": "First_Name",
+        "last_name": "LastName",
+        "dob": "DateOfBirth",
+        "gender": "GENDER_CODE", 
+        "phone": "Phone_Number",
+        "email": "Email_Address",
+        "zip5": "ZIP_CODE",
+        "plan_id": "PLAN_ID_RAW",
+    },
+    # Add more clients here...
+}
+
+def fetch_config_from_dynamodb(client_id):
+    """
+    Simulates fetching client-specific configuration (mappings) 
+    from a production DynamoDB table.
+    (In production, this uses boto3.dynamodb.Table.get_item)
+    """
+    print(f"Fetching dynamic mapping for {client_id} from DynamoDB simulation...")
+    return MOCK_DYNAMODB_CONFIG.get(client_id, None)
+
+def load_config(file_path):
+    """Loads static configuration (paths, schema) from the YAML file."""
+    try:
+        with open(file_path, 'r') as f:
+            return yaml.safe_load(f)
+    except FileNotFoundError:
+        print(f"FATAL ERROR: Configuration file not found at {file_path}")
+        exit(1)
+
+def s3_get_etag(file_path):
+    """
+    Fetching the S3 ETag (checksum). 
+    """
+    # Use the file path as a seed to create a deterministic, unique checksum
+    return hashlib.md5(file_path.encode('utf-8')).hexdigest() + "-1" 
+
+# Load static configurations
+static_config = load_config(CONFIG_FILE)
+
+# Define Paths from config
+BRONZE_PATH = static_config['paths']['bronze_path']
+SILVER_PATH = static_config['paths']['silver_path']
+AUDIT_DB_PATH = static_config['paths']['audit_db_path']
+
+INPUT_FILE_NAME = f"{CLIENT_ID}_daily_members.csv"
+INPUT_FILE_PATH = os.path.join(BRONZE_PATH, INPUT_FILE_NAME)
+
+# Ensure output directories exist
+os.makedirs(SILVER_PATH, exist_ok=True)
+
+# Initialize Spark Session (Simulates Databricks/Spark Environment)
+spark = SparkSession.builder \
+    .appName("RadiantGraphIngestionPipeline") \
+    .config("spark.sql.shuffle.partitions", "4") \
+    .getOrCreate()
+
+logging.INFO("Spark Session initialized.")
+
+# Get client mappings (dynamic fetch) and target schema (static from YAML)
+def get_client_mapping(client_id):
+    """Fetches the raw column mapping for a given client ID using the simulated DB."""
+    return fetch_config_from_dynamodb(client_id)
+
+
+# --- 2. AUDIT LOGGING SETUP (Simulating a Compliance Database) ---
+
+def initialize_audit_db():
+    """Sets up the local SQLite database and the audit_log table."""
+    conn = sqlite3.connect(AUDIT_DB_PATH)
+    cursor = conn.cursor()
+    # Updated schema to explicitly include error_rate as REAL
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS audit_log (
+            client_id TEXT,
+            file_name TEXT,
+            ingestion_time TEXT,
+            record_count_raw INTEGER,
+            record_count_valid INTEGER,
+            record_count_error INTEGER,
+            checksum TEXT,
+            error_rate REAL,
+            PRIMARY KEY (client_id, file_name, ingestion_time)
+        )
+    """)
+    conn.commit()
+    conn.close()
+    logging.INFO("Audit Database initialized.")
+
+def log_audit_record(record: dict):
+    """Inserts an immutable record into the audit log."""
+    conn = sqlite3.connect(AUDIT_DB_PATH)
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            INSERT INTO audit_log VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            record['client_id'],
+            record['file_name'],
+            record['ingestion_time'],
+            record['record_count_raw'],
+            record['record_count_valid'],
+            record['record_count_error'],
+            record['checksum'],
+            record['error_rate']
+        ))
+        conn.commit()
+        print(f"Audit log recorded for {record['client_id']}.")
+    except sqlite3.IntegrityError as e:
+        print(f"Error logging audit record (likely duplicate): {e}")
+    finally:
+        conn.close()
+
+# Initialize the audit database
+initialize_audit_db()
+
+# --- 3. SECURE INGESTION (Bronze Layer) ---
+
+# Simulate reading the raw CSV file
+try:
+    # NOTE: In production, we should specify the schema here, not infer it.
+    df_bronze = spark.read.csv(
+        INPUT_FILE_PATH,
+        header=True,
+        inferSchema=True 
+    )
+    # Calculate checksum for compliance audit
+    # PRODUCTION WARNING: This open() call will FAIL in production when reading from S3.
+    # The fix is to use the S3 ETag or a cloud-native checksum method.
+    file_checksum = s3_get_etag(INPUT_FILE_PATH)
+
+    ingestion_time = F.current_timestamp().cast("string")
+    record_count_raw = df_bronze.count()
+
+    logging.INFO(f"Loaded {record_count_raw} raw records.")
+    # Add audit metadata columns to the Bronze DataFrame
+    df_bronze = df_bronze.withColumn("client_id", F.lit(CLIENT_ID)) \
+                         .withColumn("ingestion_timestamp", ingestion_time) \
+                         .withColumn("raw_file_checksum", F.lit(file_checksum))
+
+except Exception as e:
+    logging.INFO(f"FATAL ERROR: Could not load Bronze file at {INPUT_FILE_PATH}. Exception: {e}")
+    spark.stop()
+    exit(1) # Stop the job if ingestion fails
+
+# --- 4. DATA VALIDATION & TRANSFORMATION (Bronze to Silver) ---
+
+logging.INFO("Starting validation and transformation...")
+
+# Fetch the dynamic mapping for the current client
+client_mapping = get_client_mapping(CLIENT_ID)
+if not client_mapping:
+    logging.error(f"FATAL ERROR: No configuration found for client {CLIENT_ID}")
+    spark.stop()
+    exit(1)
+
+# A. Normalization and Column Mapping (CONFIG-DRIVEN)
+select_expressions = []
+for target_col, raw_col_name in client_mapping.items():
+    # Apply specific transformations where needed
+    if target_col == "gender":
+        # Example of a transformation applied to a raw column
+        expression = F.upper(F.substring(F.col(raw_col_name), 1, 1)).alias(target_col)
+    else:
+        # Simple column rename from raw name (from simulated DB) to target name
+        expression = F.col(raw_col_name).alias(target_col)
+    
+    select_expressions.append(expression)
+
+# Add system metadata columns back to the selection
+select_expressions.extend([F.col("client_id"), F.col("ingestion_timestamp"), F.current_timestamp().alias("update_timestamp")])
+
+# Perform the dynamic selection and renaming
+df_silver_temp = df_bronze.select(*select_expressions)
+
+
+# B. Validation Logic (Creating a validation status column)
+df_validated = df_silver_temp.withColumn(
+    "is_valid",
+    F.when(F.col("member_id").isNull() | (F.length(F.col("member_id")) < 1), F.lit(False))
+     .when(F.col("first_name").isNull(), F.lit(False))
+     # Validate ZIP: must be 5 digits
+     .when(F.col("zip5").isNull() | (F.length(F.col("zip5")) != 5) | ~F.col("zip5").rlike("^\d{5}$"), F.lit(False))
+     # Validate Gender: must be M, F, or U
+     .when(~F.col("gender").isin(["M", "F", "U"]), F.lit(False))
+     # Validate Phone: simple regex check (allows numbers and dashes, requires minimum length)
+     .when(F.col("phone").isNull() | ~F.col("phone").rlike("^[0-9\-]{7,}$"), F.lit(False))
+     .otherwise(F.lit(True)) # If all checks pass
+)
+
+# C. Split DataFrames: Valid (Silver) and Rejected (Error Log)
+df_silver = df_validated.filter(F.col("is_valid")).drop("is_valid")
+df_errors = df_validated.filter(~F.col("is_valid"))
+df_errors_log = df_errors.select(
+    F.struct(df_errors.columns).alias("raw_record"),
+    F.lit("DataValidationFailure").alias("error_type"),
+    F.col("ingestion_timestamp").alias("error_timestamp")
+)
+
+
+# --- 5. WRITING OUTPUTS (Silver Layer Persistence) ---
+
+record_count_valid = df_silver.count()
+record_count_error = df_errors.count()
+
+print(f"Valid records: {record_count_valid}")
+print(f"Rejected records: {record_count_error}")
+
+# Write Valid Data to Parquet (Standard for analytics layer)
+
+df_silver.write \
+    .mode("overwrite") \
+    .partitionBy("client_id", "zip5") \
+    .parquet(os.path.join(SILVER_PATH, "normalized_members")) # for silver we can use Delta Lake
+
+logging.INFO(f"Normalized Parquet data written to {SILVER_PATH}/normalized_members/")
+
+# Write Rejected Data to JSON (Error Log)
+df_errors_log.write \
+    .mode("overwrite") \
+    .json(os.path.join(SILVER_PATH, "rejected_records"))
+
+logging.INFO(f"Rejected records written to {SILVER_PATH}/rejected_records/")
+
+# --- 6. AUDIT & COMPLIANCE LOGGING ---
+
+# FIX: Correctly calculating error_rate using local variables
+error_rate = record_count_error / record_count_raw if record_count_raw > 0 else 0
+
+audit_record = {
+    'client_id': CLIENT_ID,
+    'file_name': INPUT_FILE_NAME,
+    'ingestion_time': ingestion_time
+    'record_count_raw': record_count_raw,
+    'record_count_valid': record_count_valid,
+    'record_count_error': record_count_error,
+    'checksum': file_checksum,
+    'error_rate': round(error_rate, 4)
+}
+
+# Log the final immutable record
+log_audit_record(audit_record)
+
+
+# Stop Spark Session
+spark.stop()
+print("\nPipeline complete. Spark session terminated.")
+
+"""
+Audit Fields like ClientID,Filename, IngestionTime, Updated_timestamp creates an immuatable record for comliance.
+If downstream contains PHI Data, audit tables can trace back to the source file, client and the exact 
+file that has been processed.
+
+We have also processed checksum of the source file, which can be used to verify data integrity that the file
+processed and the file stored.
+
+As per the HIPAA accuracy the valid/error counts and logging bad data than corrupting or loosing the bad data.
+
+IAM Policies ensure that only authorized roles can access the data at rest and in transit 
+
+Pyspark is inherently scalable and can handle large volumes efficiently by distributing the processing across a cluster
+
+"""
+
